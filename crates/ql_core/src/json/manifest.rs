@@ -4,7 +4,6 @@ use crate::{
     JsonDownloadError, download,
     json::{V_1_12_2, V_A_1_0_15},
 };
-use cfg_if::cfg_if;
 use chrono::DateTime;
 use serde::Deserialize;
 
@@ -51,17 +50,12 @@ impl Manifest {
     /// Downloads a complete manifest by combining:
     /// - A *curated, but outdated* manifest
     ///   ([BetterJSONs](https://mcphackers.org/BetterJSONs/version_manifest_v2.json)).
-    /// - An *up-to-date but unpolished* manifest:
-    ///   Platform-dependent URLs (see below)
+    /// - An *up-to-date but unpolished* manifest
+    ///   ([Mojang](https://launchermeta.mojang.com/mc/game/version_manifest_v2.json)).
     ///
     /// This ensures a consistent, high-quality manifest by preserving curated data
     /// for older versions (up to `1.21.11`) and appending newer versions
-    /// from the official or forked manifests.
-    ///
-    /// # Platform-specific URLs
-    /// - ARM64 linux: <https://raw.githubusercontent.com/theofficialgman/piston-meta-arm64/refs/heads/main/mc/game/version_manifest_v2.json>
-    /// - ARM32 linux: <https://raw.githubusercontent.com/theofficialgman/piston-meta-arm32/refs/heads/main/mc/game/version_manifest_v2.json>
-    /// - Other platforms: <https://launchermeta.mojang.com/mc/game/version_manifest_v2.json>
+    /// from the official manifest.
     ///
     /// # Errors
     /// Returns an error if either file cannot be downloaded or parsed into JSON.
@@ -74,29 +68,22 @@ impl Manifest {
         Ok(manifest)
     }
 
-    #[allow(unused)]
     async fn load() -> Result<Manifest, JsonDownloadError> {
-        const ARM64: &str = "https://raw.githubusercontent.com/theofficialgman/piston-meta-arm64/refs/heads/main/mc/game/version_manifest_v2.json";
-        const ARM32: &str = "https://raw.githubusercontent.com/theofficialgman/piston-meta-arm32/refs/heads/main/mc/game/version_manifest_v2.json";
-
         // An out-of-date but curated manifest
         const OLDER_VERSIONS_JSON: &str =
             "https://mcphackers.org/BetterJSONs/version_manifest_v2.json";
 
         // An up-to-date manifest that lacks some fixes/polish
-        cfg_if!(if #[cfg(feature = "simulate_linux_arm64")] { use ARM64 as NEWER_VERSIONS_JSON;
-        } else if #[cfg(feature = "simulate_linux_arm32")] { use ARM32 as NEWER_VERSIONS_JSON;
-        } else if #[cfg(all(target_os = "linux", target_arch = "aarch64"))] { use ARM64 as NEWER_VERSIONS_JSON;
-        } else if #[cfg(all(target_os = "linux", target_arch = "arm"))] { use ARM32 as NEWER_VERSIONS_JSON;
-        } else {
-            const NEWER_VERSIONS_JSON: &str =
-                "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
-        });
+        //
+        // Mojang doesn't list LWJGL natives for Linux ARM,
+        // but `VersionDetails::fix` adds them.
+        const NEWER_VERSIONS_JSON: &str =
+            "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
 
         let old = download(OLDER_VERSIONS_JSON).uncached();
         let new = download(NEWER_VERSIONS_JSON).uncached();
 
-        let (mut older_manifest, mut newer_manifest) =
+        let (mut older_manifest, newer_manifest) =
             tokio::try_join!(old.json::<Self>(), new.json::<Self>())?;
 
         let last_lwjgl2 =
@@ -140,17 +127,29 @@ impl Manifest {
             );
         }
 
-        let l1 = &older_manifest.latest.release;
-        let l2 = &newer_manifest.latest.release;
-        if let Some(ver1) = older_manifest.find_name(l1)
-            && let Some(ver2) = newer_manifest.find_name(l2)
-            && ver1.releaseTime < ver2.releaseTime
-            && older_manifest.find_name(l2).is_some()
-        {
-            older_manifest.latest.release = l2.clone();
-        }
+        older_manifest.fix_latest_release(&newer_manifest.latest.release);
 
         Ok(older_manifest)
+    }
+
+    /// Makes sure `latest.release` points to a version that's in the list.
+    ///
+    /// BetterJSONs may use names like `26.3-lwjgl3` there,
+    /// which are filtered out of the list in [`Manifest::load`].
+    fn fix_latest_release(&mut self, official: &str) {
+        let current = &self.latest.release;
+        let fixed = [
+            official,
+            current,
+            current.strip_suffix("-lwjgl3").unwrap_or(current),
+        ]
+        .into_iter()
+        .find(|n| self.find_name(n).is_some())
+        .map(str::to_owned);
+
+        if let Some(fixed) = fixed {
+            self.latest.release = fixed;
+        }
     }
 
     /// Looks up a version by its name.
@@ -237,5 +236,44 @@ fn take_versions_newer_than(
         vec[..pos].to_vec()
     } else {
         vec.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn latest_release(latest: &str, versions: &[&str], official: &str) -> Option<String> {
+        let mut manifest = Manifest {
+            latest: Latest {
+                release: latest.to_owned(),
+            },
+            versions: versions
+                .iter()
+                .map(|id| ManifestVersion {
+                    id: (*id).to_owned(),
+                    r#type: "release".to_owned(),
+                    url: String::new(),
+                    releaseTime: DateTime::parse_from_rfc3339(V_1_12_2).unwrap(),
+                })
+                .collect(),
+        };
+        manifest.fix_latest_release(official);
+        manifest.get_latest_release().map(|n| n.id.clone())
+    }
+
+    #[test]
+    fn latest_release_is_in_list() {
+        // A snapshot being first in the list shouldn't matter
+        let versions = &["26.5-snapshot-1", "26.4.1", "26.4-snap5", "26.3"];
+        assert_eq!(
+            latest_release("26.3-lwjgl3", versions, "26.4.1").as_deref(),
+            Some("26.4.1")
+        );
+        // Official one isn't in the list
+        assert_eq!(
+            latest_release("26.3-lwjgl3", versions, "26.6").as_deref(),
+            Some("26.3")
+        );
     }
 }
